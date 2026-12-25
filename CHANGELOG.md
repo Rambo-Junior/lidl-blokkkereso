@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.2.1
+
+- Az üvegek és palackok betétdíja (`Visszav.díj`) nem szerepel többé a leggyakoribb termékek között. A végösszegekben és a keresésben megmarad.
+
 ## 3.2.0
 
 Javítások:

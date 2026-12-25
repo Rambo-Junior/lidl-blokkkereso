@@ -191,6 +191,17 @@ class ParserTests(Base):
         self.assertEqual(again.connection.execute("SELECT MIN(item_total) FROM items").fetchone()[0], -399)
 
 
+class DepositTests(Base):
+    def test_deposits_are_not_top_products_but_stay_searchable(self):
+        db = self.database()
+        names = ("Visszav.díj BF 1db", "Visszav. díj BF 4db", "Visszav.díj BF, 12db", "TEJ")
+        body = "".join(ParserTests.LINE.format(i, 1, "50,00", n, f"{n}     50  E00") for i, n in enumerate(names, 1))
+        self.add(db, html=f"<pre>{body}</pre>", total=200)
+        self.assertEqual([r["description"] for r in db.top_products()], ["TEJ"])
+        self.assertEqual(db.search_count("visszav"), 3)
+        self.assertEqual(db.stats()["spend_total"], 200)
+
+
 class ViewAndExportTests(Base):
     def test_highlight_points_to_searched_line(self):
         lines, marked = self.app.receipt_view_lines(HTML, 2)

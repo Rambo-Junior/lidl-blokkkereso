@@ -135,7 +135,7 @@ class AnalyticsTests(unittest.TestCase):
             timeout=8,
         )
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("3.2.0", p.stdout)
+        self.assertIn("3.2.1", p.stdout)
 
 
 class ReleaseTests(unittest.TestCase):

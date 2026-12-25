@@ -4,7 +4,7 @@
 
 Nem hivatalos, közösségi Linux TUI a saját Lidl digitális nyugták helyi indexeléséhez, kereséséhez és költési elemzéséhez. A projekt nem áll kapcsolatban a Lidl-lel.
 
-## v3.2.0 architektúra
+## v3.2.1 architektúra
 
 ```text
 normál Firefox
@@ -22,7 +22,7 @@ SQLite index + TUI + analitika + helyi HTML riport
 
 Nincs Playwright, nincs Lidl-jelszó tárolás, nincs Firefox-cookie másolás, nincs localhost webszerver, nincs telemetria.
 
-A Linux CLI verziója **3.2.0**. A Firefox-kiegészítő továbbra is a Mozilla által aláírt **3.0.0**, mert a 3.2.0 új funkciói kizárólag a helyi Linux alkalmazást és az SQLite-adatok megjelenítését érintik.
+A Linux CLI verziója **3.2.1**. A Firefox-kiegészítő továbbra is a Mozilla által aláírt **3.0.0**, mert a 3.2.1 új funkciói kizárólag a helyi Linux alkalmazást és az SQLite-adatok megjelenítését érintik.
 
 ## Követelmények
 
@@ -41,14 +41,14 @@ sudo apt install python3 curl unzip
 ## Telepítés vagy frissítés GitHub Release-ből
 
 ```bash
-TMP="$(mktemp -d)" && (cd "$TMP" && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.0/lidl-blokkkereso-v3.2.0-linux.zip && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.0/SHA256SUMS && grep 'lidl-blokkkereso-v3.2.0-linux.zip' SHA256SUMS | sha256sum -c - && unzip -q lidl-blokkkereso-v3.2.0-linux.zip && cd lidl-blokkkereso-v3.2.0 && ./install-v3.sh && ./promote-to-stable.sh) && rm -rf "$TMP" && hash -r && lidl-blokkkereso --version
+TMP="$(mktemp -d)" && (cd "$TMP" && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.1/lidl-blokkkereso-v3.2.1-linux.zip && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.1/SHA256SUMS && grep 'lidl-blokkkereso-v3.2.1-linux.zip' SHA256SUMS | sha256sum -c - && unzip -q lidl-blokkkereso-v3.2.1-linux.zip && cd lidl-blokkkereso-v3.2.1 && ./install-v3.sh && ./promote-to-stable.sh) && rm -rf "$TMP" && hash -r && lidl-blokkkereso --version
 ```
 
 Első telepítéskor a Firefoxban egyszer jóvá kell hagyni a Mozilla által aláírt kiegészítőt. Meglévő aktív kiegészítő esetén nincs újratelepítési felugró ablak.
 
 ## Főképernyő
 
-A v3.2.0 a kereső fölött már pénzügyi összesítést is mutat:
+A v3.2.1 a kereső fölött már pénzügyi összesítést is mutat:
 
 - összes költés;
 - aktuális hónap költése;

@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 APP_ID="lidl-blokkkereso"
 APP_NAME="Lidl blokk- és termékkereső"
-APP_VERSION="3.2.0"
+APP_VERSION="3.2.1"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/${APP_ID}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/${APP_ID}"
 PY_APP="$CACHE_DIR/lidl_app.py"
@@ -146,7 +146,7 @@ from typing import Any, Iterable, NamedTuple
 
 
 APP_NAME = "Lidl blokk- és termékkereső"
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 BASE_URL = "https://www.lidl.hu"
 LOGIN_URL = (
     BASE_URL
@@ -845,6 +845,7 @@ class Database:
         ).fetchall()
 
     def top_products(self, limit: int = 20) -> list[sqlite3.Row]:
+        """Leggyakoribb termékek; a palackok betétdíja (Visszav.díj) nem termék, ezért kimarad."""
         return self.connection.execute(
             """
             SELECT CASE WHEN article_id <> '' THEN article_id ELSE normalized END AS product_key,
@@ -855,6 +856,7 @@ class Database:
                        - COALESCE((SELECT SUM(d.amount) FROM discounts d
                                    WHERE d.receipt_id=items.receipt_id AND d.line_no=items.line_no),0)),0) AS spend
             FROM items
+            WHERE normalized NOT LIKE 'visszav%dij%'
             GROUP BY CASE WHEN article_id <> '' THEN article_id ELSE normalized END
             ORDER BY receipt_count DESC, quantity DESC, spend DESC
             LIMIT ?
