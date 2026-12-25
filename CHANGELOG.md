@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.0.1
+
+- Az `L` érvényes belépésnél nem nyit ablakot, csak jelzi, hogy be vagy lépve. Fiókváltáshoz előbb `--logout`.
+
+## 4.0.0
+
+- Nem kell többé Firefox, böngésző-kiegészítő és Native Messaging: a belépés (`L`) saját ablakban történik, a frissítés (`r`, `R`) közvetlenül a terminálból tölt le.
+- A Lidl félóránként lejáró belépési jegyét a program jelszó nélkül, magától megújítja. Ha a belépés végleg lejárt, a frissítés megnyitja a belépőablakot, majd folytatja a letöltést.
+- Jelszót a program nem lát és nem tárol. A belépés sütijei a `session.json` fájlba kerülnek, amelyet csak a saját felhasználó olvashat; `--logout` törli.
+- Minden letöltött blokk azonnal elmentődik, ezért megszakításkor sem vész el.
+- Új telepítő: `install.sh`. A belépőablakhoz `python3-gi` és `gir1.2-webkit2-4.1` szükséges.
+- A v3-as Firefoxos út tartalékként megmaradt: `--firefox` vagy `LIDL_TRANSPORT=firefox`.
+
 ## 3.2.1
 
 - Az üvegek és palackok betétdíja (`Visszav.díj`) nem szerepel többé a leggyakoribb termékek között. A végösszegekben és a keresésben megmarad.

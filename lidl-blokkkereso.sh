@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT
 set -Eeuo pipefail
 
-# V3.0.0: a Lidl API-hívásokat a felhasználó valódi Firefoxa végzi WebExtensionből.
-# Az adatok Firefox Native Messaginggel kerülnek vissza a helyi SQLite indexbe.
+# V4.0.0: belépés saját WebKit-ablakban, letöltés közvetlenül a terminálból, böngésző nélkül.
+# A v3-as Firefox-kiegészítős út tartalékként megmaradt: --firefox vagy LIDL_TRANSPORT=firefox.
 
 APP_ID="lidl-blokkkereso"
 APP_NAME="Lidl blokk- és termékkereső"
-APP_VERSION="3.2.1"
+APP_VERSION="4.0.1"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/${APP_ID}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/${APP_ID}"
 PY_APP="$CACHE_DIR/lidl_app.py"
@@ -68,9 +68,8 @@ case "${1:-}" in
     cat <<'EOF'
 Lidl blokk- és termékkereső – nem hivatalos közösségi eszköz.
 Nem áll kapcsolatban a Lidl-lel, és a Lidl nem támogatja vagy hagyta jóvá.
-A Lidl API-hívásokat a felhasználó normál Firefoxában futó WebExtension végzi.
-A böngésző és a helyi alkalmazás Firefox Native Messaginggel kommunikál.
-Nem tárol Lidl-jelszót, és nem másolja ki a Firefox cookie-adatbázisát.
+A belépés a Lidl saját oldalán történik, egy külön ablakban; a letöltés közvetlen.
+Nem tárol Lidl-jelszót; a belépés sütijeit csak a felhasználó által olvasható fájlban őrzi.
 A helyi blokkindex a felhasználó saját profiljában marad.
 Licenc: MIT
 EOF
@@ -127,6 +126,7 @@ import csv
 import curses
 import datetime as dt
 import html
+import http.client
 import json
 import locale
 import os
@@ -139,14 +139,18 @@ import sys
 import textwrap
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import webbrowser
 from html.parser import HTMLParser
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
 
 APP_NAME = "Lidl blokk- és termékkereső"
-APP_VERSION = "3.2.1"
+APP_VERSION = "4.0.1"
 BASE_URL = "https://www.lidl.hu"
 LOGIN_URL = (
     BASE_URL
@@ -167,6 +171,10 @@ BACKUP_DIR = DATA_DIR / "backups"
 EXPORT_DIR = DATA_DIR / "exports"
 SEARCH_LIMIT = 300
 PARSER_VERSION = "3.2.0"
+SESSION_PATH = DATA_DIR / "session.json"
+# A belépés és a letöltés kizárólag ezekkel a kiszolgálókkal beszélhet.
+LIDL_HOST = re.compile(r"(^|\.)lidl\.(hu|com)$")
+USE_FIREFOX = os.environ.get("LIDL_TRANSPORT", "").lower() == "firefox"
 V3_RUNS_DIR = DATA_DIR / "v3-runs"
 V3_HOST_NAME = "hu.lidl.blokkkereso"
 V3_EXTENSION_ID = "lidl-blokkkereso-v3@rambo-junior"
@@ -1147,6 +1155,310 @@ def print_price_history(database: Database, query: str, filters: SearchFilter) -
         print(f"\nTovábbi {len(seen) - 20} termék is egyezik. Pontosítsd a keresést.")
 
 
+class LidlConnectionError(RuntimeError):
+    pass
+
+
+class LoginNeededError(LidlConnectionError):
+    """A mentett munkamenet hiányzik vagy lejárt; a felhasználónak újra be kell lépnie."""
+
+
+class _LidlRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        parts = urllib.parse.urlsplit(newurl)
+        # A sütik miatt sem idegen kiszolgálóra, sem titkosítatlan kapcsolatra nem léphet át.
+        if not LIDL_HOST.search(parts.hostname or "") or parts.scheme != urllib.parse.urlsplit(BASE_URL).scheme:
+            raise urllib.error.URLError(f"váratlan átirányítás: {parts.hostname}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class LidlSession:
+    """A belépőablakban szerzett munkamenet. A Lidl belépési jegye fél óráig él, ezt csendben megújítja."""
+
+    TICKETS = ("authToken", "ldi-customertoken", "ldi-user-context")
+
+    def __init__(self, user_agent: str, cookies: list[dict[str, Any]], saved: str = "") -> None:
+        self.user_agent = user_agent
+        self.saved = saved or dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        self.jar = CookieJar()
+        for c in cookies:
+            self.jar.set_cookie(Cookie(
+                0, c["name"], c["value"], None, False, c["domain"], True, c["domain"].startswith("."),
+                c["path"], True, c["secure"], c["expires"], c["expires"] is None, None, None, {},
+            ))
+
+    @classmethod
+    def load(cls) -> "LidlSession":
+        try:
+            data = json.loads(SESSION_PATH.read_text(encoding="utf-8"))
+            return cls(data["user_agent"], data["cookies"], data["saved"])
+        except FileNotFoundError:
+            raise LoginNeededError("Még nem léptél be a Lidl-fiókodba.") from None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise LoginNeededError("A mentett belépés nem olvasható, lépj be újra.") from None
+
+    def save(self) -> None:
+        data = {"user_agent": self.user_agent, "saved": self.saved, "cookies": [
+            {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
+             "secure": c.secure, "expires": c.expires} for c in self.jar]}
+        temp = SESSION_PATH.with_suffix(".tmp")
+        temp.unlink(missing_ok=True)
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        temp.replace(SESSION_PATH)
+
+    def _get(self, url: str, accept: str) -> tuple[int, str, str, str]:
+        """(HTTP-állapot, végső cím, tartalom, Retry-After); hálózati hibánál az állapot 0."""
+        opener = urllib.request.build_opener(_LidlRedirects, urllib.request.HTTPCookieProcessor(self.jar))
+        request = urllib.request.Request(url, headers={"User-Agent": self.user_agent, "Accept": accept})
+        try:
+            with opener.open(request, timeout=30) as response:
+                return response.status, response.url, response.read().decode("utf-8", "replace"), ""
+        except urllib.error.HTTPError as error:
+            return error.code, error.url or url, "", str(error.headers.get("Retry-After") or "")
+        except (OSError, http.client.HTTPException) as error:
+            return 0, url, str(getattr(error, "reason", error)), ""
+
+    def _get_retrying(self, url: str, accept: str) -> tuple[int, str, str]:
+        for wait in (2, 5, 15, None):
+            status, final, text, retry_after = self._get(url, accept)
+            if wait is None or status not in (0, 429, 500, 502, 503, 504):
+                break
+            if retry_after.isdigit():
+                wait = min(60, max(wait, int(retry_after)))
+            print(f"Átmeneti hiba ({'hálózat' if status == 0 else f'HTTP {status}'}), újra {wait} mp múlva…", flush=True)
+            time.sleep(wait)
+        if status == 0:
+            raise LidlConnectionError(f"A Lidl nem érhető el: {text}")
+        return status, final, text
+
+    def renew(self) -> None:
+        """Új belépési jegy jelszó nélkül, a Lidl-fiók még élő munkamenetével."""
+        old = [c for c in self.jar if c.name in self.TICKETS]
+        for c in old:
+            self.jar.clear(c.domain, c.path, c.name)
+        try:
+            status, final, _ = self._get_retrying(HOME_URL, "text/html")
+        except LidlConnectionError:
+            for c in old:
+                self.jar.set_cookie(c)
+            raise
+        if any(c.name == "authToken" for c in self.jar):
+            self.save()
+            return
+        if status >= 500 or status == 429:
+            raise LidlConnectionError(f"A Lidl belépési oldala most nem működik (HTTP {status}).")
+        raise LoginNeededError("Lejárt a Lidl-belépésed.")
+
+    def fetch_json(self, url: str) -> tuple[int, Any]:
+        for attempt in (1, 2):
+            status, _, text = self._get_retrying(url, "application/json")
+            try:
+                data = json.loads(text) if status == 200 else None
+            except ValueError:
+                # JSON helyett weboldal: a kiszolgáló a belépési oldalra irányított.
+                status, data = 401, None
+            if status != 401 or attempt == 2:
+                break
+            self.renew()
+        if status == 401:
+            raise LoginNeededError("A Lidl nem fogadta el a mentett belépést.")
+        return status, data
+
+
+def _can_open_window() -> bool:
+    return bool(sys.stdin.isatty() and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
+
+
+def login_in_window() -> None:
+    """Belépés külön folyamatban nyíló ablakban, hogy a terminálos felületet ne zavarhassa."""
+    print("Megnyitom a Lidl belépőablakát. Belépés után magától bezárul…", flush=True)
+    result = subprocess.run([sys.executable, os.path.abspath(__file__), "--login-window"],
+                            stderr=subprocess.DEVNULL, check=False)
+    if result.returncode == 3:
+        raise LidlConnectionError(
+            "A belépőablakhoz hiányzik egy csomag. Telepítés: sudo apt install python3-gi gir1.2-webkit2-4.1"
+        )
+    if result.returncode == 4:
+        raise LidlConnectionError("Nincs elérhető grafikus képernyő. A gép asztaláról lépj be, ne SSH-n.")
+    if result.returncode != 0:
+        raise LoginNeededError("A belépés nem fejeződött be.")
+    print("Sikeres belépés.", flush=True)
+
+
+def run_login_window() -> int:
+    """0 = kész, 1 = félbehagyva, 3 = hiányzó csomag, 4 = nincs képernyő."""
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("WebKit2", "4.1")
+        from gi.repository import GLib, Gtk, WebKit2
+    except (ImportError, ValueError):
+        return 3
+    if not Gtk.init_check([])[0]:
+        return 4
+
+    # Memóriában tartott böngészőadat: lemezre csak a session.json kerül.
+    context = WebKit2.WebContext.new_ephemeral()
+    view = WebKit2.WebView.new_with_context(context)
+    window = Gtk.Window(title="Lidl belépés")
+    window.set_default_size(520, 820)
+    address = Gtk.Label(xalign=0, margin=6)
+    address.set_ellipsize(3)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    box.pack_start(address, False, False, 0)
+    box.pack_start(view, True, True, 0)
+    window.add(box)
+    state = {"busy": False, "done": False}
+    script = (
+        f"const r = await fetch({json.dumps(API_LIST.format(page=1))}, {{credentials: 'include', cache: 'no-store', "
+        "headers: {Accept: 'application/json'}}); "
+        "return r.ok && Array.isArray((await r.json()).items) ? 'ok' : 'nem';"
+    )
+
+    def show_address(*_: Any) -> None:
+        # Látsszon, melyik oldalra írja a felhasználó a jelszavát.
+        parts = urllib.parse.urlsplit(view.get_uri() or "")
+        address.set_text(f"{'🔒' if parts.scheme == 'https' else '⚠'} {parts.netloc}")
+
+    def on_cookies(manager: Any, result: Any) -> None:
+        cookies = []
+        for c in manager.get_all_cookies_finish(result):
+            if LIDL_HOST.search((c.get_domain() or "").lstrip(".")):
+                expires = c.get_expires()
+                cookies.append({"name": c.get_name(), "value": c.get_value(), "domain": c.get_domain(),
+                                "path": c.get_path() or "/", "secure": bool(c.get_secure()),
+                                "expires": expires.to_unix() if expires else None})
+        LidlSession(view.get_settings().get_user_agent(), cookies).save()
+        state["done"] = True
+        window.destroy()
+
+    def on_probe(_view: Any, result: Any) -> None:
+        try:
+            ok = view.call_async_javascript_function_finish(result).to_string() == "ok"
+        except GLib.Error:
+            ok = False
+        if ok:
+            context.get_cookie_manager().get_all_cookies(None, on_cookies)
+        else:
+            state["busy"] = False
+
+    def probe() -> bool:
+        same_host = urllib.parse.urlsplit(view.get_uri() or "").netloc == urllib.parse.urlsplit(BASE_URL).netloc
+        if same_host and not state["busy"] and not view.is_loading():
+            state["busy"] = True
+            view.call_async_javascript_function(script, -1, None, None, None, None, on_probe)
+        return False
+
+    def on_load(_view: Any, event: Any) -> None:
+        if event == WebKit2.LoadEvent.FINISHED:
+            GLib.timeout_add(1000, probe)
+
+    view.connect("notify::uri", show_address)
+    view.connect("load-changed", on_load)
+    view.connect("create", lambda _view, action: view.load_request(action.get_request()))
+    window.connect("destroy", Gtk.main_quit)
+    window.show_all()
+    view.load_uri(HOME_URL)
+    Gtk.main()
+    return 0 if state["done"] else 1
+
+
+class LidlClient:
+    """Lekérések a mentett munkamenettel; szükség esetén, ha van képernyő, egyszer belépést kér."""
+
+    def __init__(self) -> None:
+        self.session: LidlSession | None = None
+
+    def fetch_json(self, url: str) -> tuple[int, Any]:
+        try:
+            if self.session is None:
+                self.session = LidlSession.load()
+            return self.session.fetch_json(url)
+        except LoginNeededError as error:
+            if not _can_open_window():
+                raise LoginNeededError(f"{error} Belépés az asztalról: lidl-blokkkereso --login") from None
+            print(error, flush=True)
+            login_in_window()
+            self.session = LidlSession.load()
+            return self.session.fetch_json(url)
+
+
+def logout() -> None:
+    SESSION_PATH.unlink(missing_ok=True)
+    print("A mentett Lidl-belépés törölve erről a gépről.")
+
+
+def session_status() -> bool:
+    if USE_FIREFOX:
+        return session_status_firefox()
+    try:
+        session = LidlSession.load()
+        status, data = session.fetch_json(API_LIST.format(page=1))
+    except LidlConnectionError as error:
+        print(error)
+        return False
+    if status != 200 or not isinstance(data, dict):
+        print(f"A Lidl hibát jelzett (HTTP {status}).")
+        return False
+    print(f"Érvényes Lidl-belépés · blokkok a fiókban: {data.get('totalCount', '?')} · belépés: {pretty_date(session.saved)}")
+    return True
+
+
+def sync_index(database: Database, full: bool = False) -> None:
+    if USE_FIREFOX:
+        sync_index_firefox(database, full)
+        return
+    print("\nLidl indexfrissítés")
+    print("=" * 60)
+    client = LidlClient()
+    # Félbeszakadt bejárás után a már ismert blokkoknál nem szabad megállni.
+    walk_all = full or database.get_meta("list_walk_complete") != "1"
+    page = 1
+    while True:
+        status, data = client.fetch_json(API_LIST.format(page=page))
+        items = data.get("items") if isinstance(data, dict) else None
+        if status != 200 or not isinstance(items, list):
+            raise LidlConnectionError(f"A blokklista {page}. oldala nem tölthető le (HTTP {status}).")
+        if page == 1:
+            database.set_meta("list_walk_complete", "0")
+        total = int(data.get("totalCount") or len(items))
+        pages = max(1, -(-total // max(1, int(data.get("size") or 10))))
+        new = database.upsert_metadata([item for item in items if isinstance(item, dict)])
+        print(f"Blokklista {page}/{pages} · új: {len(new)}", flush=True)
+        if page >= pages or not items or not (walk_all or new):
+            break
+        page += 1
+        time.sleep(0.25)
+    database.set_meta("list_walk_complete", "1")
+    if page >= pages:
+        database.set_meta("full_sync_complete", "1")
+
+    pending = database.pending_rows()
+    imported = failures = 0
+    for index, row in enumerate(pending, start=1):
+        ticket = {"id": row["id"], "date": row["receipt_date"], "totalAmount": row["total_amount"],
+                  "articlesCount": row["articles_count"], "store": row["store"]}
+        status, data = client.fetch_json(API_DETAIL.format(receipt_id=urllib.parse.quote(row["id"], safe="")))
+        try:
+            if status != 200 or not isinstance(data, dict):
+                raise ValueError(f"HTTP {status}")
+            # Azonnal mentjük, így megszakításkor a már letöltött blokk megmarad.
+            database.save_detail(ticket, data)
+            imported += 1
+        except (ValueError, TypeError, AttributeError) as error:
+            failures += 1
+            print(f"  HIBÁS blokk ({pretty_date(row['receipt_date'])}): {error}")
+        print(f"Blokkok letöltése {index}/{len(pending)}", flush=True)
+        time.sleep(0.35)
+
+    database.set_meta("last_refresh", dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+    stats = database.stats()
+    print(f"Kész. Új blokk: {imported}" + (f" · hibás: {failures}" if failures else "")
+          + f" · index: {stats['receipts']} blokk, {stats['items']} tétel.")
+
+
 class BrowserBridgeError(RuntimeError):
     pass
 
@@ -1175,6 +1487,18 @@ def open_in_normal_firefox(url: str) -> None:
 
 
 def open_login_page() -> None:
+    if not USE_FIREFOX:
+        try:
+            print("A mentett belépés ellenőrzése…", flush=True)
+            status, _ = LidlSession.load().fetch_json(API_LIST.format(page=1))
+        except LoginNeededError as error:
+            print(error)
+            login_in_window()
+            return
+        if status != 200:
+            raise LidlConnectionError(f"A Lidl hibát jelzett (HTTP {status}).")
+        print("Már be vagy lépve, nincs teendőd. Másik fiókhoz előbb: lidl-blokkkereso --logout")
+        return
     print("Megnyitom a Lidl bejelentkezést a normál Firefoxban.")
     print("Belépés után indítsd újra a frissítést.")
     open_in_normal_firefox(LOGIN_URL)
@@ -1361,7 +1685,7 @@ def print_firefox_info() -> None:
     print("- Az extension tényleges futását a --session-status ellenőrzi.")
 
 
-def session_status() -> bool:
+def session_status_firefox() -> bool:
     try:
         _ensure_v3_bridge_installed()
         _cleanup_old_v3_runs()
@@ -1393,7 +1717,7 @@ def chunks(values: list[Any], size: int) -> Iterable[list[Any]]:
         yield values[index : index + size]
 
 
-def sync_index(database: Database, full: bool = False) -> None:
+def sync_index_firefox(database: Database, full: bool = False) -> None:
     print("\nLidl indexfrissítés · v3 Firefox bridge")
     print("=" * 60)
     _ensure_v3_bridge_installed()
@@ -1929,8 +2253,9 @@ class Tui:
                 action()
             except KeyboardInterrupt:
                 interrupted = True
-                print("\nMűvelet megszakítva (Ctrl+C). A Firefox-lap még dolgozhat; "
-                      "új szinkron előtt várd meg, amíg befejezi.", flush=True)
+                print("\nMűvelet megszakítva (Ctrl+C)." + (
+                    " A Firefox-lap még dolgozhat; új szinkron előtt várd meg, amíg befejezi." if USE_FIREFOX else ""
+                ), flush=True)
             except Exception as error:
                 print(f"\nHIBA: {error}", file=sys.stderr, flush=True)
             if not interrupted:
@@ -2202,8 +2527,11 @@ class Tui:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=APP_NAME)
-    parser.add_argument("--login", action="store_true", help="Lidl-belépés megnyitása a normál böngészőben")
-    parser.add_argument("--session-status", action="store_true", help="Lidl-munkamenet ellenőrzése a v3 Firefox bridge-dzsel")
+    parser.add_argument("--login", action="store_true", help="Belépés a Lidl-fiókba, külön ablakban")
+    parser.add_argument("--login-window", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--logout", action="store_true", help="A mentett Lidl-belépés törlése erről a gépről")
+    parser.add_argument("--session-status", action="store_true", help="Érvényes-e még a Lidl-belépés")
+    parser.add_argument("--firefox", action="store_true", help="Tartalék út: belépés és letöltés a v3 Firefox-kiegészítővel")
     parser.add_argument("--sync", action="store_true", help="Inkrementális frissítés")
     parser.add_argument("--full-sync", action="store_true", help="Teljes listaellenőrzés")
     parser.add_argument("--search", metavar="SZÖVEG", help="Nem interaktív keresés")
@@ -2224,7 +2552,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    global USE_FIREFOX
     args = build_parser().parse_args()
+    if args.login_window:
+        return run_login_window()
+    if args.logout:
+        logout()
+        return 0
+    USE_FIREFOX = USE_FIREFOX or args.firefox
     database = Database()
     try:
         if args.browser_info:
@@ -2306,7 +2641,10 @@ def main() -> int:
         except KeyboardInterrupt:
             print("\nKilépés (Ctrl+C).")
         return 0
-    except (OSError, ValueError, sqlite3.Error, BrowserBridgeError) as error:
+    except KeyboardInterrupt:
+        print("\nMűvelet megszakítva (Ctrl+C).", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, sqlite3.Error, BrowserBridgeError, LidlConnectionError) as error:
         print(f"HIBA: {error}", file=sys.stderr)
         return 1
     finally:

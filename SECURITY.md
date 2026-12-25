@@ -3,6 +3,7 @@
 ## Ne tölts fel nyilvánosan
 
 - `~/.local/share/lidl-blokkkereso/lidl_receipts.sqlite3`
+- `~/.local/share/lidl-blokkkereso/session.json` (hozzáférést ad a Lidl-fiókhoz)
 - nyers digitális nyugtákat
 - Firefox cookie-kat vagy teljes Firefox-profilt
 - Lidl-felhasználónevet vagy jelszót
@@ -10,7 +11,9 @@
 
 ## Hitelesítés
 
-A v3 nem tárol Lidl-jelszót és nem másolja a Firefox `cookies.sqlite` adatbázisát. A Lidl API-kéréseket a Mozilla által aláírt Firefox WebExtension indítja a felhasználó saját, bejelentkezett Firefox-munkamenetéből.
+A 4.0 a Lidl belépési sütijeit 0600 jogosultságú fájlban tárolja, jelszót nem. Átirányítást csak titkosított `lidl.hu` és `lidl.com` címre követ.
+
+A tartalékként megmaradt v3-as út nem tárol Lidl-jelszót és nem másolja a Firefox `cookies.sqlite` adatbázisát. A Lidl API-kéréseket a Mozilla által aláírt Firefox WebExtension indítja a felhasználó saját, bejelentkezett Firefox-munkamenetéből.
 
 ## Native Messaging
 

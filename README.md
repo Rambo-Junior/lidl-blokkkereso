@@ -4,30 +4,22 @@
 
 Nem hivatalos, közösségi Linux TUI a saját Lidl digitális nyugták helyi indexeléséhez, kereséséhez és költési elemzéséhez. A projekt nem áll kapcsolatban a Lidl-lel.
 
-## v3.2.1 architektúra
+## Működés
 
 ```text
-normál Firefox
+belépés a Lidl saját oldalán, külön ablakban (WebKitGTK)
       ↓
-Mozilla által aláírt WebExtension
-      ↓
-Lidl API a valódi bejelentkezett munkamenettel
-      ↓
-Firefox Native Messaging
-      ↓
-helyi Linux alkalmazás
+közvetlen lekérés a Lidl API-ból
       ↓
 SQLite index + TUI + analitika + helyi HTML riport
 ```
 
-Nincs Playwright, nincs Lidl-jelszó tárolás, nincs Firefox-cookie másolás, nincs localhost webszerver, nincs telemetria.
-
-A Linux CLI verziója **3.2.1**. A Firefox-kiegészítő továbbra is a Mozilla által aláírt **3.0.0**, mert a 3.2.1 új funkciói kizárólag a helyi Linux alkalmazást és az SQLite-adatok megjelenítését érintik.
+Nincs böngésző-kiegészítő, Playwright, jelszótárolás, localhost webszerver és telemetria. A belépés sütijei a `~/.local/share/lidl-blokkkereso/session.json` fájlban maradnak, amelyet csak a saját felhasználó olvashat. Aki ezt a fájlt megszerzi, beléphet a Lidl-fiókba, ezért ne add tovább. Törlése: `lidl-blokkkereso --logout`.
 
 ## Követelmények
 
 - Linux
-- Firefox 140+
+- WebKitGTK a belépőablakhoz
 - Python 3
 - `curl` és `unzip`
 - Lidl Magyarország fiók digitális nyugtákkal
@@ -35,20 +27,20 @@ A Linux CLI verziója **3.2.1**. A Firefox-kiegészítő továbbra is a Mozilla 
 Debian / Ubuntu / Linux Mint:
 
 ```bash
-sudo apt install python3 curl unzip
+sudo apt install python3 python3-gi gir1.2-webkit2-4.1 curl unzip
 ```
 
 ## Telepítés vagy frissítés GitHub Release-ből
 
 ```bash
-TMP="$(mktemp -d)" && (cd "$TMP" && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.1/lidl-blokkkereso-v3.2.1-linux.zip && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.1/SHA256SUMS && grep 'lidl-blokkkereso-v3.2.1-linux.zip' SHA256SUMS | sha256sum -c - && unzip -q lidl-blokkkereso-v3.2.1-linux.zip && cd lidl-blokkkereso-v3.2.1 && ./install-v3.sh && ./promote-to-stable.sh) && rm -rf "$TMP" && hash -r && lidl-blokkkereso --version
+TMP="$(mktemp -d)" && (cd "$TMP" && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v4.0.1/lidl-blokkkereso-v4.0.1-linux.zip && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v4.0.1/SHA256SUMS && grep 'lidl-blokkkereso-v4.0.1-linux.zip' SHA256SUMS | sha256sum -c - && unzip -q lidl-blokkkereso-v4.0.1-linux.zip && cd lidl-blokkkereso-v4.0.1 && ./install.sh) && rm -rf "$TMP" && hash -r && lidl-blokkkereso --version
 ```
 
-Első telepítéskor a Firefoxban egyszer jóvá kell hagyni a Mozilla által aláírt kiegészítőt. Meglévő aktív kiegészítő esetén nincs újratelepítési felugró ablak.
+Letöltött forrásból: `./install.sh`. Az első frissítéskor megnyílik a Lidl belépőablaka.
 
 ## Főképernyő
 
-A v3.2.1 a kereső fölött már pénzügyi összesítést is mutat:
+A program a kereső fölött már pénzügyi összesítést is mutat:
 
 - összes költés;
 - aktuális hónap költése;
@@ -99,7 +91,7 @@ A HTML önálló, külső JavaScript/CDN nélkül működik, és tartalmazza az 
 - `r` inkrementális frissítés
 - `R` teljes listaellenőrzés
 - `l` blokkok listája
-- `L` Lidl belépési oldal
+- `L` belépés a Lidl-fiókba, külön ablakban (csak ha szükséges)
 - `o` blokk megnyitása online
 - `s` gyors statisztika
 - `A` részletes analitika
@@ -123,16 +115,18 @@ lidl-blokkkereso --export-csv
 lidl-blokkkereso --stats
 lidl-blokkkereso --report
 lidl-blokkkereso --login
-lidl-blokkkereso --browser-info
+lidl-blokkkereso --logout
 lidl-blokkkereso --clear-index
 ```
 
-## Firefox bridge retry
+## Tartalék: a v3-as Firefox-kiegészítő
+
+Ha a közvetlen letöltés nem működne, az `install-v3.sh` telepíti a korábbi megoldást, amely a `lidl-blokkkereso --firefox --sync` paranccsal vagy a `LIDL_TRANSPORT=firefox` beállítással használható.
 
 A v3.0.2-ben bevezetett automatikus retry megmaradt. Ha az első Firefox-triggerre 30 másodpercig egyetlen extension-válasz sem érkezik, a program egyszer új `runId`-val megismétli az indítást. Diagnosztikai célból kikapcsolható:
 
 ```bash
-LIDL_V3_STARTUP_RETRIES=0 lidl-blokkkereso --sync
+LIDL_V3_STARTUP_RETRIES=0 lidl-blokkkereso --firefox --sync
 ```
 
 Helyi adatkönyvtár: `~/.local/share/lidl-blokkkereso/`

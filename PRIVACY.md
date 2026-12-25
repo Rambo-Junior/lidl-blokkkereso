@@ -12,7 +12,11 @@ Alapértelmezett adatkönyvtár:
 ~/.local/share/lidl-blokkkereso/
 ```
 
-## Firefox-kiegészítő
+## Belépés
+
+A belépés a Lidl saját oldalán, külön ablakban történik; a program a jelszót nem olvassa és nem tárolja. A belépés Lidl-sütijei a `session.json` fájlba kerülnek, amelyet csak a saját felhasználó olvashat, és csak a `lidl.hu` és `lidl.com` kiszolgálóinak küldi el őket a program. A `lidl-blokkkereso --logout` törli a fájlt.
+
+## Firefox-kiegészítő (tartalék megoldás)
 
 A v3 Firefox WebExtension a `www.lidl.hu` oldalon a felhasználó meglévő, bejelentkezett Lidl-munkamenetét használja a saját digitális nyugták lekéréséhez.
 
