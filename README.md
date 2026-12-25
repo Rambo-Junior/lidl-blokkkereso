@@ -4,7 +4,7 @@
 
 Nem hivatalos, közösségi Linux TUI a saját Lidl digitális nyugták helyi indexeléséhez, kereséséhez és költési elemzéséhez. A projekt nem áll kapcsolatban a Lidl-lel.
 
-## v3.1.0 architektúra
+## v3.2.0 architektúra
 
 ```text
 normál Firefox
@@ -22,7 +22,7 @@ SQLite index + TUI + analitika + helyi HTML riport
 
 Nincs Playwright, nincs Lidl-jelszó tárolás, nincs Firefox-cookie másolás, nincs localhost webszerver, nincs telemetria.
 
-A Linux CLI verziója **3.1.0**. A Firefox-kiegészítő továbbra is a Mozilla által aláírt **3.0.0**, mert a 3.1.0 új funkciói kizárólag a helyi Linux alkalmazást és az SQLite-adatok megjelenítését érintik.
+A Linux CLI verziója **3.2.0**. A Firefox-kiegészítő továbbra is a Mozilla által aláírt **3.0.0**, mert a 3.2.0 új funkciói kizárólag a helyi Linux alkalmazást és az SQLite-adatok megjelenítését érintik.
 
 ## Követelmények
 
@@ -41,18 +41,18 @@ sudo apt install python3 curl unzip
 ## Telepítés vagy frissítés GitHub Release-ből
 
 ```bash
-TMP="$(mktemp -d)" && (cd "$TMP" && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.1.0/lidl-blokkkereso-v3.1.0-linux.zip && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.1.0/SHA256SUMS && grep 'lidl-blokkkereso-v3.1.0-linux.zip' SHA256SUMS | sha256sum -c - && unzip -q lidl-blokkkereso-v3.1.0-linux.zip && cd lidl-blokkkereso-v3.1.0 && ./install-v3.sh && ./promote-to-stable.sh) && rm -rf "$TMP" && hash -r && lidl-blokkkereso --version
+TMP="$(mktemp -d)" && (cd "$TMP" && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.0/lidl-blokkkereso-v3.2.0-linux.zip && curl -fLO https://github.com/Rambo-Junior/lidl-blokkkereso/releases/download/v3.2.0/SHA256SUMS && grep 'lidl-blokkkereso-v3.2.0-linux.zip' SHA256SUMS | sha256sum -c - && unzip -q lidl-blokkkereso-v3.2.0-linux.zip && cd lidl-blokkkereso-v3.2.0 && ./install-v3.sh && ./promote-to-stable.sh) && rm -rf "$TMP" && hash -r && lidl-blokkkereso --version
 ```
 
 Első telepítéskor a Firefoxban egyszer jóvá kell hagyni a Mozilla által aláírt kiegészítőt. Meglévő aktív kiegészítő esetén nincs újratelepítési felugró ablak.
 
 ## Főképernyő
 
-A v3.1.0 a kereső fölött már pénzügyi összesítést is mutat:
+A v3.2.0 a kereső fölött már pénzügyi összesítést is mutat:
 
 - összes költés;
 - aktuális hónap költése;
-- előző hónap és százalékos változás;
+- előző hónap, és a változás az előző hónap azonos napjáig tartó költéséhez képest;
 - utolsó 30 nap költése;
 - átlagos blokkérték.
 
@@ -60,15 +60,16 @@ Az összesítés a már helyben indexelt, pozitív végösszegű blokkokból ké
 
 ## Analitika TUI
 
-Nyomd meg az `A` billentyűt. Öt oldal érhető el:
+Nyomd meg az `A` billentyűt. Hat oldal érhető el:
 
 1. utolsó 12 hónap költése Unicode oszlopdiagrammal;
 2. utolsó 30 nap napi trendje sparkline-nal;
 3. top 10 legdrágább blokk;
 4. top 20 leggyakoribb termék;
-5. üzletenkénti blokkszám, átlagos blokkérték és összköltés.
+5. üzletenkénti blokkszám, átlagos blokkérték és összköltés;
+6. Lidl Plus és egyéb kedvezmények havonta.
 
-Az analitika nézetben `←/→` vagy `1-5` vált oldalt, `H` elkészíti és megnyitja a helyi HTML riportot, `q` visszalép.
+Az analitika nézetben `←/→` vagy `1-6` vált oldalt, `H` elkészíti és megnyitja a helyi HTML riportot, `q` visszalép.
 
 ## HTML riport
 
@@ -90,7 +91,11 @@ A HTML önálló, külső JavaScript/CDN nélkül működik, és tartalmazza az 
 
 - `/` keresés
 - `↑` / `↓` navigálás
-- `Enter` blokk megnyitása
+- `PgUp` / `PgDn` / `Home` / `End` lapozás
+- `Enter` blokk megnyitása, a keresett tétel kiemelésével
+- `f` szűrés időszakra és üzletre
+- `p` a kijelölt termék ártörténete
+- `e` biztonsági mentés vagy CSV-export
 - `r` inkrementális frissítés
 - `R` teljes listaellenőrzés
 - `l` blokkok listája
@@ -109,6 +114,12 @@ lidl-blokkkereso --session-status
 lidl-blokkkereso --sync
 lidl-blokkkereso --full-sync
 lidl-blokkkereso --search "camembert"
+lidl-blokkkereso --search "tej" --months 3 --store "győr"
+lidl-blokkkereso --search "tej" --year 2025
+lidl-blokkkereso --price-history "camembert"
+lidl-blokkkereso --backup
+lidl-blokkkereso --restore mentes.sqlite3
+lidl-blokkkereso --export-csv
 lidl-blokkkereso --stats
 lidl-blokkkereso --report
 lidl-blokkkereso --login

@@ -95,11 +95,29 @@ def db_connect() -> sqlite3.Connection:
             indexed_ok INTEGER NOT NULL DEFAULT 0,
             indexed_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_receipts_date ON receipts(receipt_date DESC);
         """
     )
     connection.commit()
     return connection
+
+
+def set_list_walk_complete(complete: bool) -> bool:
+    """Jelzi, hogy a blokklista bejárása végigért-e; az előző értéket adja vissza.
+
+    Az első oldal blokkjai azonnal bekerülnek az adatbázisba. Ha a bejárás ezután félbeszakad,
+    a következő inkrementális futás ezeket már ismertnek látná és megállna, így a régebbi blokkok
+    végleg kimaradnának. Hiányzó jelző (3.2.0 előtti index) szintén befejezetlennek számít.
+    """
+    with db_connect() as connection:
+        row = connection.execute("SELECT value FROM meta WHERE key='list_walk_complete'").fetchone()
+        connection.execute(
+            "INSERT INTO meta(key,value) VALUES('list_walk_complete',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("1" if complete else "0",),
+        )
+    return bool(row and row[0] == "1")
 
 
 def upsert_page(items: list[dict[str, Any]]) -> list[str]:
@@ -210,11 +228,16 @@ def handle(msg: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(items, list):
             raise ValueError("Hiányzó blokklista")
         clean_items = [item for item in items if isinstance(item, dict)]
-        unknown = upsert_page(clean_items)
         page = int(msg.get("page") or 1)
+        if page == 1:
+            # A jelzőnek az oldal mentése előtt kell a lemezre kerülnie.
+            walk_all = not set_list_walk_complete(False)
+        else:
+            walk_all = bool(read_status(run_id).get("walkAll"))
+        unknown = upsert_page(clean_items)
         total_pages = max(1, int(msg.get("totalPages") or 1))
         mode = str(msg.get("mode") or "incremental")
-        continue_list = page < total_pages and (mode == "full" or len(unknown) > 0)
+        continue_list = page < total_pages and (mode == "full" or walk_all or len(unknown) > 0)
         write_status(
             run_id,
             state="running",
@@ -225,10 +248,12 @@ def handle(msg: dict[str, Any]) -> dict[str, Any]:
             totalPages=total_pages,
             totalCount=int(msg.get("totalCount") or 0),
             unknownOnPage=len(unknown),
+            walkAll=walk_all,
         )
         return {"ok": True, "unknownCount": len(unknown), "continueList": continue_list}
 
     if action == "list_done":
+        set_list_walk_complete(True)
         pending = pending_tickets()
         write_status(
             run_id,

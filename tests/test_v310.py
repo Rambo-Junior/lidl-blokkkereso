@@ -53,7 +53,7 @@ class AnalyticsTests(unittest.TestCase):
         today = app.dt.datetime.now().astimezone().date()
         current = today.replace(day=max(1, min(today.day, 20))).isoformat() + "T12:00:00+02:00"
         current2 = today.replace(day=max(1, min(today.day, 10))).isoformat() + "T12:00:00+02:00"
-        prev_date = (today.replace(day=1) - app.dt.timedelta(days=1)).replace(day=15)
+        prev_date = (today.replace(day=1) - app.dt.timedelta(days=1)).replace(day=1)
         previous = prev_date.isoformat() + "T12:00:00+02:00"
         with db.connection:
             db.connection.executemany(
@@ -127,7 +127,7 @@ class AnalyticsTests(unittest.TestCase):
         finally:
             db.close()
 
-    def test_version_is_310(self):
+    def test_version_is_current(self):
         p = subprocess.run(
             ["bash", str(ROOT / "lidl-blokkkereso.sh"), "--version"],
             capture_output=True,
@@ -135,7 +135,7 @@ class AnalyticsTests(unittest.TestCase):
             timeout=8,
         )
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("3.1.0", p.stdout)
+        self.assertIn("3.2.0", p.stdout)
 
 
 class ReleaseTests(unittest.TestCase):

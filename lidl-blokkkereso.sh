@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 APP_ID="lidl-blokkkereso"
 APP_NAME="Lidl blokk- és termékkereső"
-APP_VERSION="3.1.0"
+APP_VERSION="3.2.0"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/${APP_ID}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/${APP_ID}"
 PY_APP="$CACHE_DIR/lidl_app.py"
@@ -122,6 +122,8 @@ __LIDL_PYTHON_APP_BEGIN__
 from __future__ import annotations
 
 import argparse
+import calendar
+import csv
 import curses
 import datetime as dt
 import html
@@ -140,11 +142,11 @@ import unicodedata
 import webbrowser
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 
 APP_NAME = "Lidl blokk- és termékkereső"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 BASE_URL = "https://www.lidl.hu"
 LOGIN_URL = (
     BASE_URL
@@ -161,6 +163,10 @@ DETAIL_URL = BASE_URL + "/mre/purchase-detail?t={receipt_id}"
 
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "lidl-blokkkereso"
 DB_PATH = DATA_DIR / "lidl_receipts.sqlite3"
+BACKUP_DIR = DATA_DIR / "backups"
+EXPORT_DIR = DATA_DIR / "exports"
+SEARCH_LIMIT = 300
+PARSER_VERSION = "3.2.0"
 V3_RUNS_DIR = DATA_DIR / "v3-runs"
 V3_HOST_NAME = "hu.lidl.blokkkereso"
 V3_EXTENSION_ID = "lidl-blokkkereso-v3@rambo-junior"
@@ -220,6 +226,44 @@ def pretty_date(value: str | None) -> str:
         return value
 
 
+def months_ago(day: dt.date, months: int) -> dt.date:
+    """Naptári hónapokkal korábbi nap; hónap végén a rövidebb hónap utolsó napjára igazít."""
+    year, month0 = divmod(day.year * 12 + day.month - 1 - months, 12)
+    last = calendar.monthrange(year, month0 + 1)[1]
+    return dt.date(year, month0 + 1, min(day.day, last))
+
+
+def search_tokens(query: str) -> list[str]:
+    """Keresőszavak; a 2026.11.15. és a 2026. 11. 15. alakot az adatbázis ISO dátumára írja át."""
+    def iso(match: re.Match[str]) -> str:
+        parts = [match.group(1)] + [f"{int(g):02d}" for g in match.groups()[1:] if g]
+        return " " + "-".join(parts) + " "
+
+    query = re.sub(
+        r"(?<![\d.\-/])((?:19|20)\d{2})[.\-/]\s*(\d{1,2})(?:[.\-/]\s*(\d{1,2}))?(?!\d)\.?", iso, query
+    )
+    return [token for token in (normalize(part) for part in query.split()) if token]
+
+
+class SearchFilter(NamedTuple):
+    months: int = 0
+    year: str = ""
+    store: str = ""
+
+    def active(self) -> bool:
+        return bool(self.months or self.year or self.store)
+
+    def describe(self) -> str:
+        parts = []
+        if self.months:
+            parts.append(f"utolsó {self.months} hónap")
+        elif self.year:
+            parts.append(self.year)
+        if self.store:
+            parts.append(self.store)
+        return " · ".join(parts) or "nincs"
+
+
 class ArticleParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -227,6 +271,10 @@ class ArticleParser(HTMLParser):
         self.current_text: list[str] = []
         self.articles: list[tuple[int, dict[str, str], str]] = []
         self.line_no = 0
+        # (a megelőző terméksor száma, felirat + összeg)
+        self.discounts: list[tuple[int, str]] = []
+        self.in_discount = False
+        self.discount_line = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() != "span":
@@ -237,9 +285,14 @@ class ArticleParser(HTMLParser):
             self.current = attr
             self.current_text = []
             self.line_no += 1
+        elif "discount" in classes or attr.get("id", "").startswith("purchase_summary_"):
+            # Az összesítőben levont kupon az egész blokkra szól: 0. sor.
+            self.in_discount = True
+            self.discount_line = self.line_no if "discount" in classes else 0
+            self.current_text = []
 
     def handle_data(self, data: str) -> None:
-        if self.current is not None:
+        if self.current is not None or self.in_discount:
             self.current_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
@@ -248,6 +301,10 @@ class ArticleParser(HTMLParser):
             self.articles.append((self.line_no, self.current, text))
             self.current = None
             self.current_text = []
+        elif tag.lower() == "span" and self.in_discount:
+            self.discounts.append((self.discount_line, "".join(self.current_text).strip()))
+            self.in_discount = False
+            self.current_text = []
 
 
 class PreParser(HTMLParser):
@@ -255,10 +312,22 @@ class PreParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.in_pre = False
         self.parts: list[str] = []
+        self.article_no = 0
+        # terméksor száma -> a hozzá tartozó szövegsorok (a kedvezménysorral együtt)
+        self.article_rows: dict[int, list[int]] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() == "pre":
             self.in_pre = True
+        elif tag.lower() == "span":
+            attr = {k: (v or "") for k, v in attrs}
+            classes = set(attr.get("class", "").split())
+            is_article = "article" in classes and "data-art-description" in attr
+            if is_article:
+                self.article_no += 1
+            if is_article or "discount" in classes:
+                row = "".join(self.parts).count("\n")
+                self.article_rows.setdefault(self.article_no, []).append(row)
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "pre":
@@ -278,11 +347,15 @@ def parse_items(receipt_html: str) -> list[dict[str, Any]]:
         if re.search(r"Ft\s*/\s*(db|kg)\b", text, re.IGNORECASE):
             continue
         description = attrs.get("data-art-description", "").strip()
+        if not description or any('"' in name for name in attrs):
+            # A Lidl nem védi az idézőjelet az attribútumban ("MILBONA" GOUDA): a látható sorból olvassuk.
+            description = re.sub(r"\s+-?\d[\d\xa0]*\s+[a-z]?[A-E]\d{2}\s*$", "", text, flags=re.IGNORECASE).strip()
         if not description:
             continue
         # A blokk ezreselválasztója NBSP; a normál szóköz az oszlopok közti kitöltés.
         # Így csak a sor legutolsó száma lesz a tételösszeg, a terméknévben lévő cikkszám nem.
-        total_match = re.search(r"(-?\d(?:[\d\xa0]*\d)?)\s+[A-E]\d{2}\s*$", text, re.IGNORECASE)
+        # Az "s" előtag sztornót vagy üvegvisszaváltást jelöl (-399 sC00).
+        total_match = re.search(r"(-?\d(?:[\d\xa0]*\d)?)\s+[a-z]?[A-E]\d{2}\s*$", text, re.IGNORECASE)
         items.append(
             {
                 "line_no": line_no,
@@ -296,6 +369,33 @@ def parse_items(receipt_html: str) -> list[dict[str, Any]]:
             }
         )
     return items
+
+
+def parse_discounts(receipt_html: str) -> list[dict[str, Any]]:
+    """Kedvezménysorok; mindegyik az előtte álló terméksorhoz tartozik."""
+    parser = ArticleParser()
+    parser.feed(receipt_html or "")
+    result: list[dict[str, Any]] = []
+    for line_no, text in parser.discounts:
+        match = re.search(r"^(.*?)\s+-\s*(\d(?:[\d\xa0]*\d)?)\s+[a-z]?[A-E]\d{2}\s*$", text, re.IGNORECASE | re.DOTALL)
+        amount = parse_number(match.group(2)) if match else None
+        if match and amount:
+            label = " ".join(match.group(1).split()) or "KEDVEZMÉNY"
+            result.append({"line_no": line_no, "label": label, "amount": amount})
+    return result
+
+
+def receipt_view_lines(receipt_html: str, line_no: int | None = None) -> tuple[list[str], set[int]]:
+    """A blokk szövegsorai és a kiemelendő tétel sorindexei."""
+    parser = PreParser()
+    parser.feed(receipt_html or "")
+    raw = html.unescape("".join(parser.parts)).replace("\xa0", " ").split("\n")
+    skipped = 0
+    while skipped < len(raw) and not raw[skipped].strip():
+        skipped += 1
+    lines = receipt_plain_text(receipt_html).splitlines()
+    rows = parser.article_rows.get(line_no, []) if line_no is not None else []
+    return lines, {row - skipped for row in rows if 0 <= row - skipped < len(lines)}
 
 
 def receipt_plain_text(receipt_html: str) -> str:
@@ -333,11 +433,18 @@ class Database:
         self.path = path
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
+        # Vásárlási adatok: más helyi felhasználó ne olvashassa.
+        path.chmod(0o600)
+        self.connection.create_function("lbk_norm", 1, normalize, deterministic=True)
         self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=NORMAL")
+        self._prepare()
+
+    def _prepare(self) -> None:
         self._create_schema()
         self._repair_receipt_summaries()
+        self._reparse_saved_receipts()
 
     def _create_schema(self) -> None:
         self.connection.executescript(
@@ -375,6 +482,16 @@ class Database:
                 FOREIGN KEY(receipt_id) REFERENCES receipts(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS discounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                receipt_id TEXT NOT NULL,
+                line_no INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                amount REAL NOT NULL,
+                FOREIGN KEY(receipt_id) REFERENCES receipts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_discounts_line ON discounts(receipt_id, line_no);
             CREATE INDEX IF NOT EXISTS idx_items_normalized ON items(normalized);
             CREATE INDEX IF NOT EXISTS idx_items_article ON items(article_id);
             CREATE INDEX IF NOT EXISTS idx_items_receipt ON items(receipt_id);
@@ -417,6 +534,49 @@ class Database:
                     "UPDATE receipts SET total_amount=?, articles_count=? WHERE id=?",
                     (total, count, row["id"]),
                 )
+
+    ITEM_FIELDS = (
+        "line_no", "article_id", "description", "normalized", "quantity", "unit_price", "item_total", "tax_type"
+    )
+
+    def _reparse_saved_receipts(self) -> None:
+        """A 3.2.0 előtt mentett blokkokat egyszer újraolvassa a helyi HTML-ből, hálózat nélkül."""
+        if self.get_meta("parser_version") == PARSER_VERSION:
+            return
+        rows = self.connection.execute(
+            "SELECT id, receipt_html, receipt_date, store FROM receipts WHERE indexed_ok=1 AND receipt_html <> ''"
+        ).fetchall()
+        with self.connection:
+            self.connection.execute("DELETE FROM discounts")
+            for row in rows:
+                self._insert_discounts(row["id"], row["receipt_html"])
+                items = parse_items(row["receipt_html"])
+                saved = self.connection.execute(
+                    f"SELECT {','.join(self.ITEM_FIELDS)} FROM items WHERE receipt_id=? ORDER BY line_no", (row["id"],)
+                ).fetchall()
+                if items and [tuple(old) for old in saved] != [tuple(i[f] for f in self.ITEM_FIELDS) for i in items]:
+                    self.connection.execute("DELETE FROM items WHERE receipt_id=?", (row["id"],))
+                    self._insert_items(row["id"], items, row["receipt_date"], row["store"])
+            self.connection.execute(
+                "INSERT INTO meta(key,value) VALUES('parser_version',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (PARSER_VERSION,),
+            )
+
+    def _insert_items(
+        self, receipt_id: str, items: list[dict[str, Any]], receipt_date: str, store: str
+    ) -> None:
+        self.connection.executemany(
+            f"INSERT INTO items(receipt_id,receipt_date,store,{','.join(self.ITEM_FIELDS)}) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [(receipt_id, receipt_date, store, *(item[f] for f in self.ITEM_FIELDS)) for item in items],
+        )
+
+    def _insert_discounts(self, receipt_id: str, receipt_html: str) -> None:
+        self.connection.executemany(
+            "INSERT INTO discounts(receipt_id,line_no,label,amount) VALUES(?,?,?,?)",
+            [(receipt_id, d["line_no"], d["label"], d["amount"]) for d in parse_discounts(receipt_html)],
+        )
 
     def close(self) -> None:
         self.connection.close()
@@ -492,6 +652,7 @@ class Database:
 
         with self.connection:
             self.connection.execute("DELETE FROM items WHERE receipt_id=?", (receipt_id,))
+            self.connection.execute("DELETE FROM discounts WHERE receipt_id=?", (receipt_id,))
             self.connection.execute(
                 """
                 INSERT INTO receipts(
@@ -517,28 +678,8 @@ class Database:
                     dt.datetime.now().astimezone().isoformat(timespec="seconds"),
                 ),
             )
-            for item in items:
-                self.connection.execute(
-                    """
-                    INSERT INTO items(
-                        receipt_id, line_no, article_id, description, normalized,
-                        quantity, unit_price, item_total, tax_type, receipt_date, store
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        receipt_id,
-                        item["line_no"],
-                        item["article_id"],
-                        item["description"],
-                        item["normalized"],
-                        item["quantity"],
-                        item["unit_price"],
-                        item["item_total"],
-                        item["tax_type"],
-                        receipt_date,
-                        store,
-                    ),
-                )
+            self._insert_items(receipt_id, items, receipt_date, store)
+            self._insert_discounts(receipt_id, receipt_html)
         return len(items)
 
     def stats(self) -> dict[str, Any]:
@@ -589,11 +730,21 @@ class Database:
             """,
             (last_30_start,),
         ).fetchone()[0]
+        # A megkezdett hónapot az előző hónap ugyaneddig a napig tartó részével vetjük össze.
+        previous_same_period = self.connection.execute(
+            """
+            SELECT COALESCE(SUM(total_amount), 0)
+            FROM receipts
+            WHERE indexed_ok=1 AND total_amount > 0
+              AND substr(receipt_date,1,10) BETWEEN ? AND ?
+            """,
+            (previous_month + "-01", months_ago(today, 1).isoformat()),
+        ).fetchone()[0]
         month_change_pct = None
-        if float(previous_month_spend or 0) > 0:
+        if float(previous_same_period or 0) > 0:
             month_change_pct = (
-                (float(current_month_spend or 0) - float(previous_month_spend))
-                / float(previous_month_spend)
+                (float(current_month_spend or 0) - float(previous_same_period))
+                / float(previous_same_period)
                 * 100.0
             )
 
@@ -610,7 +761,9 @@ class Database:
             "current_month_spend": float(current_month_spend or 0),
             "previous_month": previous_month,
             "previous_month_spend": float(previous_month_spend or 0),
+            "previous_month_same_period_spend": float(previous_same_period or 0),
             "month_change_pct": month_change_pct,
+            "savings_total": self.savings()["total"],
             "last_30_days_spend": float(last_30_days_spend or 0),
         }
 
@@ -698,7 +851,9 @@ class Database:
                    MAX(description) AS description,
                    COUNT(DISTINCT receipt_id) AS receipt_count,
                    COALESCE(SUM(quantity),0) AS quantity,
-                   COALESCE(SUM(COALESCE(item_total, COALESCE(unit_price,0) * COALESCE(quantity,1))),0) AS spend
+                   COALESCE(SUM(COALESCE(item_total, COALESCE(unit_price,0) * COALESCE(quantity,1))
+                       - COALESCE((SELECT SUM(d.amount) FROM discounts d
+                                   WHERE d.receipt_id=items.receipt_id AND d.line_no=items.line_no),0)),0) AS spend
             FROM items
             GROUP BY CASE WHEN article_id <> '' THEN article_id ELSE normalized END
             ORDER BY receipt_count DESC, quantity DESC, spend DESC
@@ -723,29 +878,199 @@ class Database:
             (max(1, min(int(limit), 200)),),
         ).fetchall()
 
-    def search(self, query: str, limit: int = 300) -> list[sqlite3.Row]:
-        tokens = [normalize(part) for part in query.split() if part.strip()]
+    @staticmethod
+    def _search_where(query: str, filters: SearchFilter | None) -> tuple[str, list[Any]] | None:
+        tokens = search_tokens(query)
         if not tokens:
-            return []
+            return None
         clauses: list[str] = []
         params: list[Any] = []
         for token in tokens:
             clauses.append(
-                "(normalized LIKE ? OR lower(article_id) LIKE ? OR "
-                "lower(store) LIKE ? OR lower(receipt_date) LIKE ?)"
+                "(normalized LIKE ? ESCAPE '\\' OR lower(article_id) LIKE ? ESCAPE '\\' OR "
+                "lbk_norm(store) LIKE ? ESCAPE '\\' OR lower(receipt_date) LIKE ? ESCAPE '\\')"
             )
-            wildcard = f"%{token}%"
-            params.extend([wildcard, wildcard, wildcard, wildcard])
-        params.append(limit)
+            escaped = re.sub(r"([%_\\])", r"\\\1", token)
+            params.extend([f"%{escaped}%"] * 4)
+        if filters and filters.months:
+            clauses.append("substr(receipt_date,1,10) >= ?")
+            today = dt.datetime.now().astimezone().date()
+            params.append(months_ago(today, filters.months).isoformat())
+        elif filters and filters.year:
+            clauses.append("substr(receipt_date,1,4) = ?")
+            params.append(filters.year)
+        if filters and filters.store:
+            clauses.append("store = ?")
+            params.append(filters.store)
+        return " AND ".join(clauses), params
+
+    def search(
+        self, query: str, limit: int = SEARCH_LIMIT, filters: SearchFilter | None = None
+    ) -> list[sqlite3.Row]:
+        where = self._search_where(query, filters)
+        if where is None:
+            return []
         sql = f"""
-            SELECT id, receipt_id, line_no, article_id, description, quantity,
+            SELECT id, receipt_id, line_no, article_id, description, normalized, quantity,
                    unit_price, item_total, receipt_date, store
             FROM items
-            WHERE {' AND '.join(clauses)}
+            WHERE {where[0]}
             ORDER BY receipt_date DESC, id DESC
             LIMIT ?
         """
-        return self.connection.execute(sql, params).fetchall()
+        return self.connection.execute(sql, [*where[1], limit]).fetchall()
+
+    def search_count(self, query: str, filters: SearchFilter | None = None) -> int:
+        where = self._search_where(query, filters)
+        if where is None:
+            return 0
+        return self.connection.execute(f"SELECT COUNT(*) FROM items WHERE {where[0]}", where[1]).fetchone()[0]
+
+    def years(self) -> list[str]:
+        return [row[0] for row in self.connection.execute(
+            "SELECT DISTINCT substr(receipt_date,1,4) y FROM receipts "
+            "WHERE indexed_ok=1 AND length(receipt_date)>=10 ORDER BY y DESC")]
+
+    def stores(self) -> list[str]:
+        """Látogatott üzletek, a leggyakoribbal kezdve."""
+        return [row[0] for row in self.connection.execute(
+            "SELECT store FROM receipts WHERE indexed_ok=1 AND trim(COALESCE(store,''))<>'' "
+            "GROUP BY store ORDER BY COUNT(*) DESC, store")]
+
+    def price_history(self, article_id: str, normalized: str) -> list[dict[str, Any]]:
+        """Egy termék vásárlásai időrendben; a fizetett egységár a kedvezmény utáni ár."""
+        column, key = ("article_id", article_id) if article_id else ("normalized", normalized)
+        rows = self.connection.execute(
+            f"""
+            SELECT receipt_id, line_no, receipt_date, store, description, quantity, unit_price, item_total,
+                   COALESCE((SELECT SUM(d.amount) FROM discounts d
+                             WHERE d.receipt_id=items.receipt_id AND d.line_no=items.line_no),0) AS discount
+            FROM items WHERE {column}=? ORDER BY receipt_date, id
+            """,
+            (key,),
+        ).fetchall()
+        result = []
+        for row in rows:
+            quantity = float(row["quantity"] or 1) or 1.0
+            gross = row["item_total"] if row["item_total"] is not None else (row["unit_price"] or 0) * quantity
+            shelf = row["unit_price"] if row["unit_price"] is not None else gross / quantity
+            # Kedvezmény nélkül a pontos polci ár kell, nem a kerekített sorösszeg hányadosa.
+            paid = shelf - row["discount"] / quantity
+            result.append({**dict(row), "quantity": quantity, "shelf": float(shelf), "paid": float(paid)})
+        # A sztornó nem vásárlás, a negatív ára elrontaná a legolcsóbb árat.
+        return [row for row in result if row["paid"] >= 0] or result
+
+    def savings(self) -> dict[str, float]:
+        plus, other = self.connection.execute(
+            "SELECT COALESCE(SUM(CASE WHEN label LIKE 'LIDL PLUS%' THEN amount END),0), "
+            "COALESCE(SUM(CASE WHEN label NOT LIKE 'LIDL PLUS%' THEN amount END),0) FROM discounts"
+        ).fetchone()
+        return {"plus": float(plus), "other": float(other), "total": float(plus + other)}
+
+    def monthly_savings(self, months: int = 12) -> list[dict[str, Any]]:
+        by_month = {row[0]: (row[1], row[2]) for row in self.connection.execute(
+            """
+            SELECT substr(r.receipt_date,1,7),
+                   COALESCE(SUM(CASE WHEN d.label LIKE 'LIDL PLUS%' THEN d.amount END),0),
+                   COALESCE(SUM(CASE WHEN d.label NOT LIKE 'LIDL PLUS%' THEN d.amount END),0)
+            FROM discounts d JOIN receipts r ON r.id=d.receipt_id
+            GROUP BY 1
+            """)}
+        result = []
+        for row in self.monthly_spend(months):
+            plus, other = by_month.get(row["month"], (0.0, 0.0))
+            result.append({"month": row["month"], "plus": float(plus), "other": float(other),
+                           "total": float(plus + other)})
+        return result
+
+    def backup(self, path: Path | None = None) -> Path:
+        path = _output_path(path, BACKUP_DIR, "lidl-mentes", ".sqlite3")
+        # Előbb ideiglenes néven, hogy hiba esetén ne maradjon épnek látszó, félkész mentés.
+        temp = path.with_name(path.name + ".tmp")
+        try:
+            temp.touch(mode=0o600)
+            target = sqlite3.connect(temp)
+            try:
+                self.connection.backup(target)
+                target.execute("PRAGMA journal_mode=DELETE")
+                if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("a mentés ellenőrzése nem sikerült")
+            finally:
+                target.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return path
+
+    def restore(self, source_path: Path) -> Path:
+        """Visszatöltés ellenőrzött mentésből; előtte a jelenlegi indexet is elmenti."""
+        source_path = Path(source_path).expanduser()
+        if not source_path.is_file():
+            raise ValueError(f"nincs ilyen fájl: {source_path}")
+        if source_path.resolve() == self.path.resolve():
+            raise ValueError("ez maga az élő adatbázis, nem mentés")
+        # Ellenőrzött, külön példányból dolgozunk; az eredeti mentés érintetlen marad.
+        source = sqlite3.connect(":memory:")
+        try:
+            try:
+                origin = sqlite3.connect(f"{source_path.resolve().as_uri()}?mode=ro", uri=True)
+                try:
+                    origin.backup(source)
+                finally:
+                    origin.close()
+                healthy = source.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                columns = {t: {row[1] for row in source.execute(f"PRAGMA table_info({t})")}
+                           for t in ("meta", "receipts", "items")}
+            except sqlite3.DatabaseError as error:
+                raise ValueError(f"nem olvasható SQLite-mentés ({error})") from error
+            if not healthy:
+                raise ValueError("a mentés sérült")
+            needed = {
+                "meta": {"key", "value"},
+                "receipts": {"id", "receipt_date", "total_amount", "articles_count", "store",
+                             "receipt_html", "indexed_ok", "indexed_at"},
+                "items": {"id", "receipt_id", "line_no", "article_id", "description", "normalized", "quantity",
+                          "unit_price", "item_total", "tax_type", "receipt_date", "store"},
+            }
+            if any(not needed[t] <= columns[t] for t in needed):
+                raise ValueError("ez nem az asztali Lidl blokkkereső mentése")
+            safety = self.backup()
+            source.backup(self.connection)
+        finally:
+            source.close()
+        self.connection.execute("PRAGMA journal_mode=WAL")
+        self._prepare()
+        return safety
+
+    def export_csv(self, path: Path | None = None) -> tuple[Path, int]:
+        """Minden tétel, magyar táblázatkezelőhöz: pontosvessző, tizedesvessző, UTF-8 BOM."""
+        path = _output_path(path, EXPORT_DIR, "lidl-tetelek", ".csv")
+
+        def number(value: Any) -> str:
+            return "" if value is None else f"{float(value):.3f}".rstrip("0").rstrip(".").replace(".", ",")
+
+        rows = self.connection.execute(
+            """
+            SELECT i.*, COALESCE((SELECT SUM(d.amount) FROM discounts d
+                                  WHERE d.receipt_id=i.receipt_id AND d.line_no=i.line_no),0) AS discount
+            FROM items i ORDER BY i.receipt_date DESC, i.receipt_id, i.line_no
+            """
+        ).fetchall()
+        path.touch(mode=0o600)
+        with path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle, delimiter=";")
+            writer.writerow(["Dátum", "Üzlet", "Termék", "Cikkszám", "Mennyiség", "Egységár",
+                             "Összeg", "Kedvezmény", "Fizetett", "Blokkazonosító"])
+            for row in rows:
+                gross = row["item_total"]
+                if gross is None:
+                    gross = (row["unit_price"] or 0) * (row["quantity"] or 1)
+                writer.writerow([
+                    (row["receipt_date"] or "")[:10], row["store"], row["description"], row["article_id"],
+                    number(row["quantity"]), number(row["unit_price"]), number(gross),
+                    number(row["discount"]), number(gross - row["discount"]), row["receipt_id"],
+                ])
+        return path, len(rows)
 
     def receipt(self, receipt_id: str) -> sqlite3.Row | None:
         return self.connection.execute(
@@ -769,6 +1094,55 @@ class Database:
             self.connection.execute("DELETE FROM items")
             self.connection.execute("DELETE FROM receipts")
             self.connection.execute("DELETE FROM meta")
+
+
+def _output_path(path: Path | None, folder: Path, stem: str, suffix: str) -> Path:
+    if path is None:
+        stamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        path = folder / f"{stem}-{stamp}{suffix}"
+        number = 2
+        while path.exists():
+            path = folder / f"{stem}-{stamp}-{number}{suffix}"
+            number += 1
+    path = Path(path).expanduser()
+    if path.exists():
+        raise ValueError(f"már létezik, nem írom felül: {path}")
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, mode=0o700)
+    return path
+
+
+def price_summary(rows: list[dict[str, Any]]) -> str:
+    """Egysoros összegzés a fizetett (kedvezményes) egységárakból."""
+    low = min(rows, key=lambda row: row["paid"])
+    high = max(rows, key=lambda row: row["paid"])
+    last = rows[-1]
+    average = sum(row["paid"] for row in rows) / len(rows)
+    return (
+        f"legolcsóbb: {money(low['paid'])} ({pretty_date(low['receipt_date'])[:10]}) · "
+        f"legdrágább: {money(high['paid'])} ({pretty_date(high['receipt_date'])[:10]}) · "
+        f"legutóbb: {money(last['paid'])} · átlag: {money(round(average))}"
+    )
+
+
+def print_price_history(database: Database, query: str, filters: SearchFilter) -> None:
+    seen: list[tuple[str, str]] = []
+    for row in database.search(query, limit=100000, filters=filters):
+        key = (row["article_id"], "") if row["article_id"] else ("", row["normalized"])
+        if key not in seen:
+            seen.append(key)
+    if not seen:
+        print("Nincs találat.")
+        return
+    for key in seen[:20]:
+        rows = database.price_history(*key)
+        print(f"\n{rows[-1]['description']} · cikkszám: {key[0] or '–'} · {len(rows)} vásárlás")
+        print("  " + price_summary(rows))
+        for row in rows:
+            extra = f" (polci ár: {money(row['shelf'])})" if row["discount"] else ""
+            print(f"  {pretty_date(row['receipt_date'])[:10]}  {money(row['paid']):>12}{extra}  {row['store']}")
+    if len(seen) > 20:
+        print(f"\nTovábbi {len(seen) - 20} termék is egyezik. Pontosítsd a keresést.")
 
 
 class BrowserBridgeError(RuntimeError):
@@ -1026,6 +1400,8 @@ def sync_index(database: Database, full: bool = False) -> None:
     mode = "full" if full else "incremental"
     if full:
         print("Teljes listaellenőrzés a normál Firefoxban.")
+    elif database.get_meta("list_walk_complete") != "1":
+        print("Az előző listaletöltés nem ért végig (vagy régebbi verzióval készült): most minden listaoldalt átnézek.")
     else:
         print("Inkrementális frissítés a normál Firefoxban.")
 
@@ -1137,6 +1513,9 @@ def generate_html_report(database: Database, path: Path | None = None) -> Path:
     top_receipts = database.top_receipts(10)
     top_products = database.top_products(20)
     stores = database.store_stats(50)
+    savings = database.savings()
+    savings_months = database.monthly_savings(12)
+    max_saving = max((row["total"] for row in savings_months), default=0.0) or 1.0
     max_month = max((float(row["total"]) for row in months), default=0.0) or 1.0
     max_day = max((float(row["total"]) for row in days), default=0.0) or 1.0
 
@@ -1146,6 +1525,12 @@ def generate_html_report(database: Database, path: Path | None = None) -> Path:
         f'<div class="bar-track"><i style="width:{float(row["total"])/max_month*100:.2f}%"></i></div>'
         f'<b>{esc(money(row["total"]))}</b><small>{int(row["receipts"])} blokk</small></div>'
         for row in months
+    )
+    savings_rows = "".join(
+        f'<div class="bar-row"><span>{esc(row["month"])}</span>'
+        f'<div class="bar-track"><i style="width:{row["total"]/max_saving*100:.2f}%"></i></div>'
+        f'<b>{esc(money(row["total"]))}</b><small></small></div>'
+        for row in savings_months
     )
     daily_bars = "".join(
         f'<div class="day" title="{esc(str(row["day"]))}: {esc(money(row["total"]))}">'
@@ -1215,20 +1600,24 @@ footer {{margin-top:24px;color:var(--muted)}}
 <div class="muted">Helyi riport · generálva: {esc(generated)}</div>
 <div class="cards">
 <div class="card"><span>Összes költés</span><b>{esc(money(stats['spend_total']))}</b></div>
-<div class="card"><span>{esc(stats['current_month'])}</span><b>{esc(money(stats['current_month_spend']))}</b><small class="muted">előző hónaphoz: {change}</small></div>
+<div class="card"><span>{esc(stats['current_month'])}</span><b>{esc(money(stats['current_month_spend']))}</b><small class="muted">előző hónap azonos napjáig: {change}</small></div>
 <div class="card"><span>Utolsó 30 nap</span><b>{esc(money(stats['last_30_days_spend']))}</b></div>
 <div class="card"><span>Átlagos blokk</span><b>{esc(money(stats['average_receipt']))}</b></div>
+<div class="card"><span>Összes kedvezmény</span><b>{esc(money(savings['total']))}</b><small class="muted">Lidl Plus: {esc(money(savings['plus']))}</small></div>
 <div class="card"><span>Blokkok</span><b>{int(stats['receipts'])}</b><small class="muted">{int(stats['items'])} tétel</small></div>
 </div>
 <div class="grid">
 <section class="panel"><h2>Havi költés · 12 hónap</h2>{monthly_rows}</section>
 <section class="panel"><h2>Napi költés · 30 nap</h2><div class="daily">{daily_bars}</div><p class="muted">Összesen: {esc(money(stats['last_30_days_spend']))}</p></section>
+<section class="panel"><h2>Megtakarítás · 12 hónap</h2>{savings_rows}<p class="muted">Összesen: Lidl Plus {esc(money(savings['plus']))} · egyéb kedvezmény és kupon {esc(money(savings['other']))}</p></section>
 </div>
 <section class="panel" style="margin-top:16px"><h2>Top 10 legdrágább blokk</h2><table><thead><tr><th>Dátum</th><th>Üzlet</th><th>Tétel</th><th class="num">Összeg</th></tr></thead><tbody>{receipt_rows}</tbody></table></section>
 <section class="panel" style="margin-top:16px"><h2>Top 20 leggyakoribb termék</h2><table><thead><tr><th>Termék</th><th class="num">Blokk</th><th class="num">Menny.</th><th class="num">Összköltés</th></tr></thead><tbody>{product_rows}</tbody></table></section>
 <section class="panel" style="margin-top:16px"><h2>Üzletek</h2><table><thead><tr><th>Üzlet</th><th class="num">Blokk</th><th class="num">Átlag</th><th class="num">Költés</th></tr></thead><tbody>{store_rows}</tbody></table></section>
 <footer>Az adatok kizárólag a helyi SQLite indexből készültek. A riport nem tölt fel adatot sehova.</footer>
 </main></body></html>'''
+    path.touch(mode=0o600)
+    path.chmod(0o600)
     path.write_text(document, encoding="utf-8")
     return path
 
@@ -1250,6 +1639,9 @@ class Tui:
         self.results: list[sqlite3.Row] = []
         self.selected = 0
         self.offset = 0
+        self.total = 0
+        self.page_size = 10
+        self.filters = SearchFilter()
         self.message = "Írj be keresést a / billentyűvel."
 
     def run(self) -> None:
@@ -1282,9 +1674,24 @@ class Tui:
             elif key in (curses.KEY_UP, ord("k")):
                 if self.results:
                     self.selected = max(0, self.selected - 1)
+            elif key == curses.KEY_NPAGE and self.results:
+                self.selected = min(len(self.results) - 1, self.selected + self.page_size)
+            elif key == curses.KEY_PPAGE and self.results:
+                self.selected = max(0, self.selected - self.page_size)
+            elif key == curses.KEY_HOME:
+                self.selected = 0
+            elif key == curses.KEY_END and self.results:
+                self.selected = len(self.results) - 1
             elif key in (10, 13, curses.KEY_ENTER):
                 if self.results:
-                    self._receipt_view(screen, self.results[self.selected]["receipt_id"])
+                    row = self.results[self.selected]
+                    self._receipt_view(screen, row["receipt_id"], row["line_no"])
+            elif key in (ord("f"), ord("F")):
+                self._choose_filters(screen)
+            elif key in (ord("p"), ord("P")) and self.results:
+                self._price_view(screen, self.results[self.selected])
+            elif key in (ord("e"), ord("E")):
+                self._export_menu(screen)
             elif key in (ord("r"), curses.KEY_F5):
                 self._external_action(screen, lambda: sync_index(self.db, full=False))
                 self._refresh_results()
@@ -1306,12 +1713,14 @@ class Tui:
             elif key in (ord("D"),):
                 if self._confirm(screen, "BIZTOSAN törlöd a teljes helyi blokkindexet?"):
                     self.db.clear_index()
-                    self.results = []
                     self.query = ""
+                    self.filters = SearchFilter()
+                    self._refresh_results()
                     self.message = "A helyi index törölve."
 
     def _refresh_results(self) -> None:
-        self.results = self.db.search(self.query) if self.query else []
+        self.results = self.db.search(self.query, filters=self.filters)
+        self.total = self.db.search_count(self.query, self.filters)
         self.selected = min(self.selected, max(0, len(self.results) - 1))
         self.offset = 0
 
@@ -1345,19 +1754,21 @@ class Tui:
         screen.addnstr(
             3,
             0,
-            f" Előző hónap: {money(stats['previous_month_spend'])} · változás: {percent_text(stats['month_change_pct'])} · "
+            f" Előző hónap: {money(stats['previous_month_spend'])} · változás azonos napig: {percent_text(stats['month_change_pct'])} · "
             f"utolsó 30 nap: {money(stats['last_30_days_spend'])}",
             width - 1,
         )
         last = pretty_date(stats["last_refresh"]) if stats["last_refresh"] else "még nem volt"
         screen.addnstr(4, 0, f" Utolsó frissítés: {last}", width - 1)
         screen.hline(5, 0, curses.ACS_HLINE, width)
-        screen.addnstr(6, 0, f" Keresés: {self.query or '—'}", width - 1, curses.A_BOLD)
-        screen.addnstr(7, 0, f" Találatok: {len(self.results)}", width - 1)
+        screen.addnstr(6, 0, f" Keresés: {self.query or '—'}   Szűrő: {self.filters.describe()}", width - 1, curses.A_BOLD)
+        shown = f" (az első {len(self.results)} látszik, szűkítsd a keresést)" if self.total > len(self.results) else ""
+        screen.addnstr(7, 0, f" Találatok: {self.total}{shown}", width - 1)
 
         list_top = 9
-        list_bottom = height - 4
+        list_bottom = height - 5
         visible = max(1, list_bottom - list_top)
+        self.page_size = visible
         if self.selected < self.offset:
             self.offset = self.selected
         elif self.selected >= self.offset + visible:
@@ -1372,9 +1783,10 @@ class Tui:
             attr = curses.A_REVERSE if result_index == self.selected else curses.A_NORMAL
             screen.addnstr(list_top + display_row, 1, line, width - 3, attr)
 
-        screen.hline(height - 3, 0, curses.ACS_HLINE, width)
-        help_line = "/ keres · ↑↓ · ENTER blokk · r frissít · R teljes · l blokkok · A analitika · s stat · D index · q vége"
-        screen.addnstr(height - 2, 0, help_line, width - 1)
+        screen.hline(height - 4, 0, curses.ACS_HLINE, width)
+        help_line = "/ keres · f szűrő · ENTER blokk · p ár · o online · l blokkok · A elemzés"
+        screen.addnstr(height - 3, 0, help_line, width - 1)
+        screen.addnstr(height - 2, 0, "r frissít · R teljes · L belépés · e mentés · s stat · D törlés · q vége", width - 1)
         screen.addnstr(height - 1, 0, " " + self.message, width - 1, curses.A_DIM)
         screen.refresh()
 
@@ -1392,10 +1804,115 @@ class Tui:
         finally:
             curses.noecho()
             curses.curs_set(0)
-        self.results = self.db.search(self.query) if self.query else []
         self.selected = 0
-        self.offset = 0
-        self.message = f"{len(self.results)} találat."
+        self._refresh_results()
+        self.message = f"{self.total} találat."
+
+    def _menu(self, screen: Any, title: str, options: list[str], selected: int = 0) -> int | None:
+        """Görgethető választólista; None = mégse."""
+        offset = 0
+        while True:
+            height, width = screen.getmaxyx()
+            visible = max(1, min(len(options), height - 6))
+            box_width = max(20, min(width - 4, max(len(title), 34, *(len(o) for o in options)) + 6))
+            if height < 7 or width < 24:
+                return None
+            offset = min(max(offset, selected - visible + 1), selected)
+            box = curses.newwin(visible + 4, box_width, (height - visible - 4) // 2, (width - box_width) // 2)
+            box.keypad(True)
+            box.box()
+            box.addnstr(1, 2, title, box_width - 4, curses.A_BOLD)
+            for row, index in enumerate(range(offset, min(len(options), offset + visible))):
+                attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
+                box.addnstr(2 + row, 2, options[index].ljust(box_width - 4), box_width - 4, attr)
+            box.addnstr(visible + 2, 2, "↑↓ · ENTER választ · q mégse", box_width - 4, curses.A_DIM)
+            box.refresh()
+            key = box.getch()
+            if key in (ord("q"), ord("Q"), 27):
+                return None
+            if key in (10, 13, curses.KEY_ENTER):
+                return selected
+            if key in (curses.KEY_DOWN, ord("j")):
+                selected = min(len(options) - 1, selected + 1)
+            elif key in (curses.KEY_UP, ord("k")):
+                selected = max(0, selected - 1)
+            elif key == curses.KEY_RESIZE:
+                screen.erase()
+                screen.refresh()
+
+    def _choose_filters(self, screen: Any) -> None:
+        periods = [SearchFilter()] + [SearchFilter(months=m) for m in (1, 3, 6)]
+        periods += [SearchFilter(year=year) for year in self.db.years()]
+        labels = ["Minden időszak"] + [p.describe().capitalize() for p in periods[1:]]
+        current = SearchFilter(self.filters.months, self.filters.year)
+        chosen = self._menu(screen, "Időszak", labels, periods.index(current) if current in periods else 0)
+        if chosen is None:
+            return
+        self._draw(screen)
+        stores = [""] + self.db.stores()
+        store = self._menu(screen, "Üzlet", ["Minden üzlet"] + stores[1:],
+                           stores.index(self.filters.store) if self.filters.store in stores else 0)
+        if store is None:
+            return
+        self.filters = SearchFilter(periods[chosen].months, periods[chosen].year, stores[store])
+        self.selected = 0
+        self._refresh_results()
+        self.message = f"Szűrő: {self.filters.describe()}."
+
+    def _export_menu(self, screen: Any) -> None:
+        choice = self._menu(screen, "Mentés és export",
+                            ["Biztonsági mentés készítése", "Tételek exportálása CSV-be"])
+        if choice is None:
+            return
+        try:
+            if choice == 0:
+                self.message = f"Mentés kész: {self.db.backup()}"
+            else:
+                path, count = self.db.export_csv()
+                self.message = f"{count} tétel exportálva: {path}"
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.message = f"HIBA: {error}"
+
+    def _price_view(self, screen: Any, item: sqlite3.Row) -> None:
+        rows = self.db.price_history(item["article_id"] or "", item["normalized"])
+        newest = list(reversed(rows))
+        top = 0
+        while True:
+            screen.erase()
+            height, width = screen.getmaxyx()
+            if height < 12 or width < 40:
+                screen.addnstr(0, 0, "Túl kicsi a terminál.", max(1, width - 1))
+                screen.refresh()
+                if screen.getch() in (ord("q"), ord("Q"), 27):
+                    return
+                continue
+            screen.addnstr(0, 0, f" Ártörténet · {item['description']} · {len(rows)} vásárlás ", width - 1, curses.A_BOLD)
+            for index, part in enumerate(price_summary(rows).split(" · ")):
+                screen.addnstr(1 + index // 2, 1 + (index % 2) * (width // 2), part, width // 2 - 2)
+            paid = [row["paid"] for row in rows]
+            # A legalacsonyabb árhoz viszonyítva, különben a kis árváltozás nem látszana.
+            screen.addnstr(3, 1, "Trend: " + sparkline([p - min(paid) for p in paid], width - 12), width - 3)
+            screen.hline(4, 0, curses.ACS_HLINE, width)
+            visible = height - 7
+            top = min(top, max(0, len(newest) - visible))
+            for index, row in enumerate(newest[top : top + visible]):
+                extra = f" (polci: {money(row['shelf'])})" if row["discount"] else ""
+                line = f"{pretty_date(row['receipt_date'])[:10]}  {money(row['paid']):>12}{extra}  ×{row['quantity']:g}  {row['store']}"
+                screen.addnstr(5 + index, 1, line, width - 3)
+            screen.hline(height - 2, 0, curses.ACS_HLINE, width)
+            screen.addnstr(height - 1, 0, "Fizetett egységár, kedvezménnyel · ↑↓/PgUp/PgDn · q vissza", width - 1)
+            screen.refresh()
+            key = screen.getch()
+            if key in (ord("q"), ord("Q"), 27, curses.KEY_LEFT):
+                return
+            if key in (curses.KEY_DOWN, ord("j")):
+                top += 1
+            elif key in (curses.KEY_UP, ord("k")):
+                top = max(0, top - 1)
+            elif key == curses.KEY_NPAGE:
+                top += visible
+            elif key == curses.KEY_PPAGE:
+                top = max(0, top - visible)
 
     def _external_action(self, screen: Any, action: Any) -> None:
         # Ctrl+C esetén is mindig állítsuk helyre a curses terminált.
@@ -1449,9 +1966,10 @@ class Tui:
             f"Összes költés: {money(stats['spend_total'])}",
             f"Aktuális hónap: {money(stats['current_month_spend'])}",
             f"Előző hónap: {money(stats['previous_month_spend'])}",
-            f"Havi változás: {percent_text(stats['month_change_pct'])}",
+            f"Változás az előző hónap azonos napjáig: {percent_text(stats['month_change_pct'])}",
             f"Utolsó 30 nap: {money(stats['last_30_days_spend'])}",
             f"Átlagos blokk: {money(stats['average_receipt'])}",
+            f"Összes kedvezmény: {money(stats['savings_total'])}",
             f"Függő/hibás blokkok: {stats['pending']}",
             f"Teljes lista elkészült: {'igen' if stats['full_sync_complete'] else 'nem'}",
             f"Utolsó frissítés: {pretty_date(stats['last_refresh']) if stats['last_refresh'] else '–'}",
@@ -1472,7 +1990,7 @@ class Tui:
 
     def _analytics_view(self, screen: Any) -> None:
         page = 0
-        titles = ["Havi költés", "Napi trend", "Top blokkok", "Top termékek", "Üzletek"]
+        titles = ["Havi költés", "Napi trend", "Top blokkok", "Top termékek", "Üzletek", "Megtakarítás"]
         while True:
             screen.erase()
             height, width = screen.getmaxyx()
@@ -1484,7 +2002,7 @@ class Tui:
                 continue
 
             stats = self.db.stats()
-            header = f" Lidl analitika · {page + 1}/5 · {titles[page]} "
+            header = f" Lidl analitika · {page + 1}/{len(titles)} · {titles[page]} "
             screen.addnstr(0, 0, header, width - 1, curses.A_BOLD)
             screen.addnstr(
                 1,
@@ -1539,6 +2057,20 @@ class Tui:
                     )
                     room = max(8, width - len(suffix) - 6)
                     lines.append(f"{index:>2}. {desc[:room]}{suffix}")
+            elif page == 5:
+                savings = self.db.savings()
+                lines.append(
+                    f"Összesen: {money(savings['total'])} · Lidl Plus: {money(savings['plus'])} · "
+                    f"egyéb kedvezmény, kupon: {money(savings['other'])}"
+                )
+                lines.append("")
+                months = self.db.monthly_savings(12)
+                maximum = max(row["total"] for row in months)
+                bar_width = max(8, width - 28)
+                for row in months:
+                    lines.append(
+                        f"{row['month']} {bar_text(row['total'], maximum, bar_width):<{bar_width}} {money(row['total']):>14}"
+                    )
             else:
                 for index, row in enumerate(self.db.store_stats(50), start=1):
                     lines.append(
@@ -1552,8 +2084,8 @@ class Tui:
                 screen.addnstr(row_index, 1, line, width - 3)
 
             screen.hline(height - 3, 0, curses.ACS_HLINE, width)
-            screen.addnstr(height - 2, 0, "←/→ lap · 1-5 közvetlen · H HTML riport · q vissza", width - 1)
-            screen.addnstr(height - 1, 0, " 1 havi · 2 napi · 3 top blokkok · 4 top termékek · 5 üzletek", width - 1, curses.A_DIM)
+            screen.addnstr(height - 2, 0, "←/→ lap · 1-6 közvetlen · H HTML riport · q vissza", width - 1)
+            screen.addnstr(height - 1, 0, " 1 havi · 2 napi · 3 top blokkok · 4 top termékek · 5 üzletek · 6 megtakarítás", width - 1, curses.A_DIM)
             screen.refresh()
 
             key = screen.getch()
@@ -1563,7 +2095,7 @@ class Tui:
                 page = (page + 1) % len(titles)
             elif key in (curses.KEY_LEFT, ord("j")):
                 page = (page - 1) % len(titles)
-            elif key in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
+            elif key in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5"), ord("6")):
                 page = int(chr(key)) - 1
             elif key in (ord("h"), ord("H")):
                 self._external_action(screen, lambda: open_html_report(self.db))
@@ -1628,14 +2160,16 @@ class Tui:
             elif key in (ord("o"), ord("O")):
                 self._external_action(screen, lambda: open_online(receipts[selected]["id"]))
 
-    def _receipt_view(self, screen: Any, receipt_id: str) -> None:
+    def _receipt_view(self, screen: Any, receipt_id: str, line_no: int | None = None) -> None:
         receipt = self.db.receipt(receipt_id)
         if not receipt:
             self.message = "A blokk nem található."
             return
-        text = receipt_plain_text(receipt["receipt_html"] or "")
-        lines = text.splitlines() or ["A blokk üres."]
-        top = 0
+        lines, marked = receipt_view_lines(receipt["receipt_html"] or "", line_no)
+        lines = lines or ["A blokk üres."]
+        # A keresett tétel a képernyő közepére kerül.
+        body = max(1, screen.getmaxyx()[0] - 4)
+        top = max(0, min(min(marked) - body // 2, len(lines) - body)) if marked else 0
         while True:
             screen.erase()
             height, width = screen.getmaxyx()
@@ -1644,7 +2178,8 @@ class Tui:
             screen.hline(1, 0, curses.ACS_HLINE, width)
             visible = height - 4
             for row_index, line in enumerate(lines[top : top + visible], start=2):
-                screen.addnstr(row_index, 0, line, width - 1)
+                attr = curses.A_REVERSE | curses.A_BOLD if top + row_index - 2 in marked else curses.A_NORMAL
+                screen.addnstr(row_index, 0, line, width - 1, attr)
             screen.hline(height - 2, 0, curses.ACS_HLINE, width)
             screen.addnstr(height - 1, 0, "↑↓/PgUp/PgDn görget · o online megnyitás · q vissza", width - 1)
             screen.refresh()
@@ -1670,6 +2205,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sync", action="store_true", help="Inkrementális frissítés")
     parser.add_argument("--full-sync", action="store_true", help="Teljes listaellenőrzés")
     parser.add_argument("--search", metavar="SZÖVEG", help="Nem interaktív keresés")
+    parser.add_argument("--price-history", metavar="SZÖVEG", help="Az egyező termékek ártörténete")
+    period = parser.add_mutually_exclusive_group()
+    period.add_argument("--months", type=int, choices=range(1, 121), default=0, metavar="N", help="Keresés csak az utolsó N hónapban")
+    period.add_argument("--year", default="", metavar="ÉÉÉÉ", help="Keresés csak az adott évben")
+    parser.add_argument("--store", default="", metavar="ÜZLET", help="Keresés csak az üzletben; a név részlete is elég")
+    parser.add_argument("--backup", nargs="?", const="", metavar="FÁJL", help="Biztonsági mentés készítése")
+    parser.add_argument("--restore", metavar="FÁJL", help="Index visszaállítása mentésből")
+    parser.add_argument("--export-csv", nargs="?", const="", metavar="FÁJL", help="Minden tétel exportálása CSV-be")
     parser.add_argument("--stats", action="store_true", help="Statisztika kiírása")
     parser.add_argument("--report", action="store_true", help="HTML költési riport készítése és megnyitása")
     parser.add_argument("--clear-index", action="store_true", help="Helyi index törlése")
@@ -1711,13 +2254,47 @@ def main() -> int:
         if args.report:
             open_html_report(database)
             return 0
+        if args.backup is not None:
+            print(f"Mentés kész: {database.backup(Path(args.backup) if args.backup else None)}")
+            return 0
+        if args.export_csv is not None:
+            path, count = database.export_csv(Path(args.export_csv) if args.export_csv else None)
+            print(f"{count} tétel exportálva: {path}")
+            return 0
+        if args.restore:
+            answer = input("A jelenlegi index lecserélődik a mentésre. Írd be: VISSZAALLIT\n> ")
+            if answer == "VISSZAALLIT":
+                safety = database.restore(Path(args.restore))
+                stats = database.stats()
+                print(f"Visszaállítva: {stats['receipts']} blokk, {stats['items']} tétel.")
+                print(f"Az előző index mentése: {safety}")
+            return 0
+        filters = SearchFilter()
+        if args.search is not None or args.price_history is not None:
+            store = args.store
+            if store:
+                matches = [name for name in database.stores() if normalize(store) in normalize(name)]
+                exact = [name for name in matches if normalize(store) == normalize(name)]
+                matches = exact or matches
+                if len(matches) != 1:
+                    print("Nincs ilyen üzlet." if not matches else "Több üzlet is egyezik:\n  " + "\n  ".join(matches),
+                          file=sys.stderr)
+                    return 2
+                store = matches[0]
+            filters = SearchFilter(args.months, args.year, store)
+        if args.price_history is not None:
+            print_price_history(database, args.price_history, filters)
+            return 0
         if args.search is not None:
-            rows = database.search(args.search)
+            rows = database.search(args.search, filters=filters)
             for row in rows:
                 print(
                     f"{pretty_date(row['receipt_date'])}\t{row['description']}\t"
                     f"{money(row['unit_price'])}\t{row['store']}\t{row['receipt_id']}"
                 )
+            total = database.search_count(args.search, filters)
+            if total > len(rows):
+                print(f"{total} találatból az első {len(rows)} látszik.", file=sys.stderr)
             return 0
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print("A TUI-hoz terminál szükséges. Használható: --sync, --full-sync, --search, --stats, --report, --login, --session-status, --browser-info")
@@ -1727,6 +2304,9 @@ def main() -> int:
         except KeyboardInterrupt:
             print("\nKilépés (Ctrl+C).")
         return 0
+    except (OSError, ValueError, sqlite3.Error, BrowserBridgeError) as error:
+        print(f"HIBA: {error}", file=sys.stderr)
+        return 1
     finally:
         database.close()
 
